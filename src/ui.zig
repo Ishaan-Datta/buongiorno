@@ -29,6 +29,16 @@ fn artWidth(art: []const u8) usize {
     return width;
 }
 
+const home_min_width = artWidth(title);
+const splash_min_width = artWidth(splash);
+const title_height = mem.count(u8, title, "\n") + 1;
+const splash_height = mem.count(u8, splash, "\n") + 1;
+const title_spacing = 2;
+const field_spacing = 1;
+const field_height = 4;
+const bar_height = 2;
+const home_min_height = title_height + title_spacing + field_height * 2 + field_spacing + bar_height;
+
 pub const Loop = struct {
     term: spoon.Term,
     context: spoon.Term.RenderContext = undefined,
@@ -36,6 +46,7 @@ pub const Loop = struct {
     drm_sync_ticks: u8 = 0,
     drm_ambiguity_logged: bool = false,
     drm_error_logged: bool = false,
+    small_geometry_logged: bool = false,
     view: enum { home, power } = .home,
     field: enum { username, password } = .username,
     power: PowerAction = .reboot,
@@ -125,6 +136,11 @@ pub const Loop = struct {
         self.password.len = 0;
         self.password_cursor = 0;
         self.select_all = false;
+
+        // Authentication blocks the input loop. DRM may have replaced the
+        // boot framebuffer while PAM was running, so synchronize before using
+        // the terminal dimensions to lay the form out again.
+        _ = self.syncDrmOutput(true);
 
         self.context = try self.term.getRenderContext();
         try self.renderHome();
@@ -334,16 +350,13 @@ pub const Loop = struct {
         try rc.clear();
         try rc.hideCursor();
 
-        const title_height = mem.count(u8, title, "\n") + 1;
-        const title_width = artWidth(title);
+        if (!self.geometryFits(home_min_width, home_min_height, "login form")) {
+            return self.renderUnavailable();
+        }
 
-        const title_spacing = 2;
-        const field_spacing = 1;
-        const field_height = 4;
         const region_height = title_height + title_spacing + field_height * 2 + field_spacing;
-        const bar_height = 2;
         const vpad = (self.term.height - bar_height - region_height) / 2;
-        const hpad = (self.term.width - title_width) / 2;
+        const hpad = (self.term.width - home_min_width) / 2;
 
         var title_rows = mem.split(u8, title, "\n");
         var i: usize = 0;
@@ -362,7 +375,7 @@ pub const Loop = struct {
             .cursor = self.username_cursor,
             .selected = self.view == .home and self.field == .username and self.select_all,
         }, .{
-            .width = title_width,
+            .width = home_min_width,
             .height = field_height,
             .left = hpad,
             .top = username_top,
@@ -373,7 +386,7 @@ pub const Loop = struct {
             .cursor = self.password_cursor,
             .selected = self.view == .home and self.field == .password and self.select_all,
         }, .{
-            .width = title_width,
+            .width = home_min_width,
             .height = field_height,
             .left = hpad,
             .top = password_top,
@@ -387,7 +400,7 @@ pub const Loop = struct {
             };
             const text = self.currentText();
             const cursor = self.currentCursor().*;
-            const viewport_start = textViewportStart(text.len, cursor, title_width - 5);
+            const viewport_start = textViewportStart(text.len, cursor, home_min_width - 5);
             const cursor_x = hpad + 2 + cursor - viewport_start;
             try rc.moveCursorTo(cursor_y, cursor_x);
             try rc.showCursor();
@@ -473,6 +486,10 @@ pub const Loop = struct {
         const width = 24;
         const height = btn_height * 3 + 2;
 
+        if (!terminalHasSize(self.term.width, self.term.height, width, height)) {
+            return;
+        }
+
         const hpad = (self.term.width - width) / 2;
         const vpad = (self.term.height - height) / 2;
 
@@ -546,11 +563,14 @@ pub const Loop = struct {
         const rc = &self.context;
         try rc.clear();
         try rc.hideCursor();
-        const splash_height = mem.count(u8, splash, "\n") + 1;
-        const splash_width = artWidth(splash);
+
+        try self.term.fetchSize();
+        if (!self.geometryFits(splash_min_width, splash_height, "login status")) {
+            return self.renderUnavailable();
+        }
 
         const vpad = (self.term.height - splash_height) / 2;
-        const hpad = (self.term.width - splash_width) / 2;
+        const hpad = (self.term.width - splash_min_width) / 2;
 
         var lines = mem.split(u8, splash, "\n");
         var i: usize = 0;
@@ -559,7 +579,48 @@ pub const Loop = struct {
             try rc.writeAllWrapping(line);
         }
     }
+
+    fn geometryFits(
+        self: *Loop,
+        min_width: usize,
+        min_height: usize,
+        view_name: []const u8,
+    ) bool {
+        if (terminalHasSize(self.term.width, self.term.height, min_width, min_height)) {
+            self.small_geometry_logged = false;
+            return true;
+        }
+
+        if (!self.small_geometry_logged) {
+            std.log.warn(
+                "terminal geometry {d}x{d} is too small for {s}; waiting for resize",
+                .{ self.term.width, self.term.height, view_name },
+            );
+            self.small_geometry_logged = true;
+        }
+        return false;
+    }
+
+    fn renderUnavailable(self: *Loop) !void {
+        if (self.term.width == 0 or self.term.height == 0) return;
+
+        const message = "waiting for display...";
+        const visible_len = @min(message.len, self.term.width);
+        const top = (self.term.height - 1) / 2;
+        const left = (self.term.width - visible_len) / 2;
+        try self.context.moveCursorTo(top, left);
+        try self.context.writeAllWrapping(message[0..visible_len]);
+    }
 };
+
+fn terminalHasSize(
+    width: usize,
+    height: usize,
+    min_width: usize,
+    min_height: usize,
+) bool {
+    return width >= min_width and height >= min_height;
+}
 
 const ParsedKey = struct {
     key: ?Loop.Key,
@@ -743,6 +804,28 @@ fn textViewportStart(text_len: usize, cursor: usize, capacity: usize) usize {
 test "ASCII art retains its original layout width" {
     try std.testing.expectEqual(@as(usize, 58), artWidth(title));
     try std.testing.expectEqual(@as(usize, 68), artWidth(splash));
+}
+
+test "terminal size checks safely reject transitional DRM geometries" {
+    try std.testing.expect(!terminalHasSize(0, 0, home_min_width, home_min_height));
+    try std.testing.expect(!terminalHasSize(
+        home_min_width - 1,
+        home_min_height,
+        home_min_width,
+        home_min_height,
+    ));
+    try std.testing.expect(!terminalHasSize(
+        home_min_width,
+        home_min_height - 1,
+        home_min_width,
+        home_min_height,
+    ));
+    try std.testing.expect(terminalHasSize(
+        home_min_width,
+        home_min_height,
+        home_min_width,
+        home_min_height,
+    ));
 }
 
 test "form edits text and retains field cursors" {

@@ -68,11 +68,10 @@ pub fn syncTerminalToOutput(
 
     const current = try getWinSize(fd);
 
-    if (current.ws_col == new_cols and
-        current.ws_row == new_rows and
-        current.ws_xpixel == resolution.width and
-        current.ws_ypixel == resolution.height)
-    {
+    // Linux virtual consoles do not reliably preserve ws_xpixel/ws_ypixel.
+    // The UI only consumes rows and columns, so including pixel dimensions in
+    // this comparison caused TIOCSWINSZ and a full redraw every retry interval.
+    if (hasCellGeometry(current, new_cols, new_rows)) {
         return .unchanged;
     }
 
@@ -226,6 +225,10 @@ fn setWinSize(fd: std.posix.fd_t, new_size: linux.winsize) !void {
     try ioctlPtr(fd, linux.T.IOCSWINSZ, &ws);
 }
 
+fn hasCellGeometry(current: linux.winsize, columns: u16, rows: u16) bool {
+    return current.ws_col == columns and current.ws_row == rows;
+}
+
 fn ioctlPtr(fd: std.posix.fd_t, request: usize, ptr: anytype) !void {
     while (true) {
         const rc = linux.syscall3(
@@ -241,4 +244,17 @@ fn ioctlPtr(fd: std.posix.fd_t, request: usize, ptr: anytype) !void {
             else => return error.IoctlFailed,
         }
     }
+}
+
+test "cell geometry ignores unstable virtual-console pixel dimensions" {
+    const current: linux.winsize = .{
+        .ws_row = 45,
+        .ws_col = 160,
+        .ws_xpixel = 0,
+        .ws_ypixel = 0,
+    };
+
+    try std.testing.expect(hasCellGeometry(current, 160, 45));
+    try std.testing.expect(!hasCellGeometry(current, 159, 45));
+    try std.testing.expect(!hasCellGeometry(current, 160, 44));
 }

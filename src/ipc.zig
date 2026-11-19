@@ -15,13 +15,18 @@ pub const Login = struct {
         failed,
     };
 
-    pub fn run(self: *Login, allocator: std.mem.Allocator, stream: std.net.Stream) !Reaction {
+    pub fn run(
+        self: *Login,
+        allocator: std.mem.Allocator,
+        reader: anytype,
+        writer: anytype,
+    ) !Reaction {
         while (true) {
             const sent_request = self.request;
 
-            try sent_request.writeTo(allocator, stream.writer().any());
+            try sent_request.writeTo(allocator, writer);
 
-            const response = try Response.readFrom(allocator, stream.reader());
+            const response = try Response.readFrom(allocator, reader);
             defer response.deinit(allocator);
 
             if (sent_request == .cancel_session) {
@@ -46,7 +51,10 @@ pub const Login = struct {
                         err.description,
                     });
 
-                    self.request = .cancel_session;
+                    // greetd automatically cancels the session after any error.
+                    // Sending cancel_session here adds a redundant round trip and
+                    // can race the authentication worker shutting down.
+                    return .failed;
                 },
                 .auth_message => |data| {
                     self.request = switch (data.auth_message_type) {
@@ -90,7 +98,7 @@ pub const Request = union(enum) {
     },
     cancel_session,
 
-    pub fn writeTo(self: Request, allocator: std.mem.Allocator, writer: std.io.AnyWriter) !void {
+    pub fn writeTo(self: Request, allocator: std.mem.Allocator, writer: anytype) !void {
         var payload = std.ArrayList(u8).init(allocator);
         defer payload.deinit();
 
@@ -125,7 +133,7 @@ pub const Response = union(enum) {
         auth_message: []const u8,
     },
 
-    pub fn readFrom(allocator: std.mem.Allocator, reader: std.net.Stream.Reader) !Response {
+    pub fn readFrom(allocator: std.mem.Allocator, reader: anytype) !Response {
         const length = try reader.readInt(u32, native_endian);
 
         const payload = try allocator.alloc(u8, length);
@@ -172,7 +180,7 @@ test "request: create_session" {
     const request: Request = .{ .create_session = .{ .username = "root" } };
     try request.writeTo(std.testing.allocator, string.writer().any());
 
-    const size = std.mem.readIntNative(u32, string.items[0..4]);
+    const size = std.mem.readInt(u32, string.items[0..4], native_endian);
     try std.testing.expectEqual(@as(u32, 43), size);
 
     try std.testing.expectEqualStrings(
@@ -191,11 +199,62 @@ test "request: start_session" {
     } };
     try request.writeTo(std.testing.allocator, string.writer().any());
 
-    const size = std.mem.readIntNative(u32, string.items[0..4]);
+    const size = std.mem.readInt(u32, string.items[0..4], native_endian);
     try std.testing.expectEqual(@as(u32, 67), size);
 
     try std.testing.expectEqualStrings(
         "{\"type\":\"start_session\",\"cmd\":[\"cmd\",\"arg\"],\"env\":[\"name\",\"value\"]}",
         string.items[4..],
     );
+}
+
+test "authentication error fails without a redundant cancellation" {
+    var responses = std.ArrayList(u8).init(std.testing.allocator);
+    defer responses.deinit();
+
+    try appendFrame(
+        responses.writer(),
+        "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"Password:\"}",
+    );
+    try appendFrame(
+        responses.writer(),
+        "{\"type\":\"error\",\"error_type\":\"auth_error\",\"description\":\"bad password\"}",
+    );
+
+    var response_stream = std.io.fixedBufferStream(responses.items);
+    var requests = std.ArrayList(u8).init(std.testing.allocator);
+    defer requests.deinit();
+
+    var login: Login = .{
+        .request = .{ .create_session = .{ .username = "user" } },
+        .password = "incorrect",
+        .command = "session",
+    };
+
+    try std.testing.expectEqual(
+        Login.Reaction.failed,
+        try login.run(
+            std.testing.allocator,
+            response_stream.reader(),
+            requests.writer(),
+        ),
+    );
+
+    var expected = std.ArrayList(u8).init(std.testing.allocator);
+    defer expected.deinit();
+    try (Request{ .create_session = .{ .username = "user" } }).writeTo(
+        std.testing.allocator,
+        expected.writer(),
+    );
+    try (Request{ .post_auth_message_response = .{ .response = "incorrect" } }).writeTo(
+        std.testing.allocator,
+        expected.writer(),
+    );
+
+    try std.testing.expectEqualSlices(u8, expected.items, requests.items);
+}
+
+fn appendFrame(writer: anytype, payload: []const u8) !void {
+    try writer.writeInt(u32, @intCast(payload.len), native_endian);
+    try writer.writeAll(payload);
 }

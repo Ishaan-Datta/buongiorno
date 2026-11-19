@@ -36,6 +36,16 @@ pub fn build(b: *std.Build) void {
     unit_tests.root_module.addImport("spoon", spoon.module("spoon"));
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
+
+    const ipc_tests = b.addTest(.{
+        .root_source_file = b.path("src/ipc.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ipc_tests.linkLibC();
+    const run_ipc_tests = b.addRunArtifact(ipc_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_ipc_tests.step);
 }

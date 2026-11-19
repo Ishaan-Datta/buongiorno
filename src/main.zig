@@ -18,7 +18,10 @@ pub fn logFn(
         .debug => std.posix.LOG.DEBUG,
     };
     var buffer: [1024]u8 = undefined;
-    const msg = std.fmt.bufPrintZ(&buffer, format, args) catch unreachable;
+    const msg = std.fmt.bufPrintZ(&buffer, format, args) catch {
+        std.c.syslog(syslog_level, "%s", "log message exceeded 1024 bytes");
+        return;
+    };
     std.c.syslog(syslog_level, "%s", msg.ptr);
 }
 pub const std_options: std.Options = .{
@@ -30,6 +33,8 @@ var loop: ui.Loop = .{
 };
 
 pub fn main() !void {
+    errdefer |err| std.log.err("fatal error: {s}", .{@errorName(err)});
+
     var gpa: std.heap.GeneralPurposeAllocator(.{}) = .{};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
@@ -92,7 +97,11 @@ pub fn main() !void {
                     .password = fields.password,
                     .command = command,
                 };
-                const reaction = login.run(allocator, socket) catch |err| {
+                const reaction = login.run(
+                    allocator,
+                    socket.reader(),
+                    socket.writer(),
+                ) catch |err| {
                     std.log.err("login IPC failed: {s}", .{@errorName(err)});
                     try loop.resetAfterFailedLogin();
                     continue;
@@ -154,6 +163,7 @@ fn getUsernames(allocator: std.mem.Allocator) ![][]const u8 {
 }
 pub fn panic(msg: []const u8, trace: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
     @setCold(true);
+    std.log.err("panic: {s}", .{msg});
     loop.term.cook() catch {};
     std.builtin.default_panic(msg, trace, ret_addr);
 }
