@@ -50,57 +50,6 @@ Adding it using the default package:
 }
 ```
 
-## Binary Cache
-
-Pre-built `x86_64-linux` packages are published to a Nix binary cache backed by GitHub Pages and GitHub Releases.
-
-### Flake configuration
-
-Add the cache to your flake's `nixConfig`:
-
-```nix
-{
-  nixConfig = {
-    extra-substituters = [
-      "https://ishaan-datta.github.io/buongiorno/"
-    ];
-
-    extra-trusted-public-keys = [
-      "buongiorno-1:W5d2rkv6ZGelFHr/bFPNvNBPt3MASzyiGj0r0ykOADA="
-    ];
-  };
-}
-```
-
-Nix may prompt you to accept these flake-provided configuration options the first time you use the flake.
-
-### NixOS configuration
-
-To configure the cache system-wide on NixOS:
-
-```nix
-{
-  nix.settings = {
-    extra-substituters = [
-      "https://ishaan-datta.github.io/buongiorno/"
-    ];
-
-    extra-trusted-public-keys = [
-      "buongiorno-1:W5d2rkv6ZGelFHr/bFPNvNBPt3MASzyiGj0r0ykOADA="
-    ];
-  };
-}
-```
-
-After rebuilding your system, Nix will use the cache whenever a matching store path is available. You can test the cache without changing your system configuration:
-
-```sh
-nix build github:Ishaan-Datta/buongiorno \
-  --option extra-substituters https://ishaan-datta.github.io/buongiorno/ \
-  --option extra-trusted-public-keys \
-    'buongiorno-1:W5d2rkv6ZGelFHr/bFPNvNBPt3MASzyiGj0r0ykOADA='
-```
-
 ## Usage
 
 For a machine with exactly one connected native DRM output, no new option is needed.
